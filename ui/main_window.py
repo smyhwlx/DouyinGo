@@ -9,6 +9,7 @@ import os
 import sys
 import subprocess
 import platform
+from typing import Optional
 
 # 添加父目录到路径
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -23,8 +24,129 @@ from ui.styles import MAIN_WINDOW_STYLE
 from core.downloader import DownloadManager
 from core.youtube_downloader import YouTubeDownloader
 from core.twitter_downloader import TwitterDownloader
-from core.koushare_downloader import KoushareDownloader
 from core.thumbnail_extractor import get_video_duration, format_duration
+from core.account_downloader import (
+    AccountBatchDownloader,
+    DouyinAccountClient,
+    RetryOptions,
+    YtDlpAccountDownloader,
+    task_hash,
+    DOUYIN_DOWNLOAD_LOCK,
+)
+
+
+class AccountDownloadWorker(QThread):
+    """账号级批量下载线程"""
+
+    progress_updated = pyqtSignal(str, int, str)
+    status_changed = pyqtSignal(str, str)
+    download_completed = pyqtSignal(str, dict)
+    error_occurred = pyqtSignal(str, str)
+
+    def __init__(self, task_id: str, platform_name: str, url: str, output_dir: str, mode: str = "account",
+                 published_within_days: Optional[int] = None):
+        super().__init__()
+        self.task_id = task_id
+        self.platform_name = platform_name
+        self.url = url
+        self.output_dir = output_dir
+        self.mode = mode
+        self.published_within_days = published_within_days
+
+    def run(self):
+        if self.platform_name == "douyin":
+            self.progress_updated.emit(self.task_id, 0, "等待前面的抖音任务完成...")
+            with DOUYIN_DOWNLOAD_LOCK:
+                self._run_download()
+        else:
+            self._run_download()
+
+    def _run_download(self):
+        try:
+            self.status_changed.emit(self.task_id, "downloading")
+            self.progress_updated.emit(self.task_id, 1, "正在识别发布账号...")
+
+            if self.platform_name == "douyin":
+                result = self._download_douyin_account()
+            elif self.platform_name == "youtube":
+                result = self._download_youtube_account()
+            else:
+                raise ValueError("账号图文模式目前支持抖音和 YouTube")
+
+            if result.get("success"):
+                self.progress_updated.emit(self.task_id, 100, "部分完成" if result.get("partial_success") else "下载完成")
+                self.status_changed.emit(self.task_id, "success")
+                self.download_completed.emit(self.task_id, result)
+            else:
+                error = result.get("error", "账号队列下载失败")
+                self.status_changed.emit(self.task_id, "error")
+                self.error_occurred.emit(self.task_id, error)
+        except Exception as exc:
+            self.status_changed.emit(self.task_id, "error")
+            self.error_occurred.emit(self.task_id, str(exc))
+
+    def _download_douyin_account(self) -> dict:
+        client = DouyinAccountClient()
+
+        def collect_progress(progress, message):
+            self.progress_updated.emit(self.task_id, min(40, max(2, progress)), message)
+
+        if self.mode == "note":
+            profile, tasks = client.collect_note_tasks(self.url, progress_callback=collect_progress)
+            profile.metadata["collection_complete"] = True
+        else:
+            profile = client.profile_from_url(self.url)
+            self.progress_updated.emit(self.task_id, 8, f"已识别账号：{profile.display_name}")
+            tasks = client.collect_image_tasks(
+                profile,
+                progress_callback=collect_progress,
+                published_within_days=self.published_within_days,
+            )
+        if not tasks:
+            return {
+                "success": False,
+                "error": "未采集到图文图片；可能需要登录 Cookie、账号无图文，或平台触发风控。",
+                "downloaded_files": [],
+            }
+
+        downloader = AccountBatchDownloader(
+            self.output_dir,
+            retry_options=RetryOptions(max_attempts=3, sleep_seconds=1),
+            create_png_copy=False,
+        )
+
+        def download_progress(progress, message):
+            mapped = 40 + int(progress * 0.6)
+            self.progress_updated.emit(self.task_id, min(99, mapped), message)
+
+        summary = downloader.download_tasks(tasks, progress_callback=download_progress)
+        downloaded_files = [{"type": "image", "path": path} for path in summary.downloaded_files]
+        return {
+            "success": (summary.success_count + summary.skipped_count) > 0,
+            "partial_success": summary.failed_count > 0 or not profile.metadata.get("collection_complete", False),
+            "profile": profile.__dict__,
+            "summary": summary.__dict__,
+            "downloaded_files": downloaded_files,
+            "mode": self.mode,
+        }
+
+    def _download_youtube_account(self) -> dict:
+        downloader = YtDlpAccountDownloader(self.output_dir)
+        profile = downloader.profile_from_url(self.url, "youtube")
+        self.progress_updated.emit(self.task_id, 8, f"已识别账号：{profile.display_name}")
+
+        def progress_callback(progress, message):
+            self.progress_updated.emit(self.task_id, min(99, max(10, progress)), message)
+
+        summary = downloader.download_account(profile, progress_callback=progress_callback)
+        downloaded_files = [{"type": "media", "path": path} for path in summary.downloaded_files]
+        return {
+            "success": summary.failed_count == 0,
+            "partial_success": summary.success_count > 0 and summary.failed_count > 0,
+            "profile": profile.__dict__,
+            "summary": summary.__dict__,
+            "downloaded_files": downloaded_files,
+        }
 
 
 class MainWindow(QMainWindow):
@@ -36,8 +158,7 @@ class MainWindow(QMainWindow):
         self.download_manager = DownloadManager()
         self.youtube_downloader = YouTubeDownloader()
         self.twitter_downloader = TwitterDownloader()
-        self.koushare_downloader = KoushareDownloader()
-        self.current_quality = "原画"
+        self.account_download_dir = os.path.join(os.getcwd(), "account_downloads")
         self.download_workers = {}  # 保存活跃的下载工作线程
         self.init_ui()
         self.connect_signals()
@@ -49,7 +170,7 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(MAIN_WINDOW_STYLE)
 
         # 设置窗口图标
-        icon_path = os.path.join(os.path.dirname(__file__), "..", "resources", "icons", "icons8-youtube-100.png")
+        icon_path = os.path.join(os.path.dirname(__file__), "..", "resources", "icons", "app_icon.ico")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
@@ -117,8 +238,6 @@ class MainWindow(QMainWindow):
             return self.extract_youtube_url(text)
         elif platform == "twitter":
             return self.extract_twitter_url(text)
-        elif platform == "koushare":
-            return self.extract_koushare_url(text)
         else:
             return text
 
@@ -131,10 +250,13 @@ class MainWindow(QMainWindow):
 
         # 匹配抖音链接的正则表达式
         patterns = [
-            r'https?://v\.douyin\.com/[a-zA-Z0-9]+/?',
+            r'https?://v\.douyin\.com/[a-zA-Z0-9_-]+/?',
             r'https?://www\.douyin\.com/video/\d+',
+            r'https?://(?:www\.|m\.)?douyin\.com/(?:note|gallery|slides)/\d+',
+            r'https?://www\.douyin\.com/user/[^/?#\s]+',
             r'https?://www\.iesdouyin\.com/share/video/\d+',
-            r'https?://dy\.tt/[a-zA-Z0-9]+'
+            r'https?://www\.iesdouyin\.com/share/note/\d+',
+            r'https?://dy\.tt/[a-zA-Z0-9_-]+'
         ]
 
         for pattern in patterns:
@@ -143,6 +265,9 @@ class MainWindow(QMainWindow):
                 return match.group(0)
 
         # 如果没有找到 URL，但文本本身看起来像 URL
+        match = re.search(r'https?://(?:v\.douyin\.com|(?:www\.|m\.)?douyin\.com|(?:www\.)?iesdouyin\.com|dy\.tt)/[^\s<>"\u3000-\u303f\u4e00-\u9fff]+', text)
+        if match:
+            return match.group(0).rstrip('.,;!?)')
         text = text.strip()
         if text.startswith('http') and ('douyin.com' in text or 'dy.tt' in text):
             # 提取第一个空格之前的部分
@@ -203,13 +328,6 @@ class MainWindow(QMainWindow):
 
         return text
 
-    def extract_koushare_url(self, text: str) -> str:
-        """
-        从文本中提取寇享链接
-        """
-        extracted_url = self.koushare_downloader.extract_koushare_url_from_text(text)
-        return extracted_url or text.strip()
-
     def on_paste_clicked(self):
         """粘贴按钮点击"""
         # 获取剪贴板内容
@@ -227,8 +345,7 @@ class MainWindow(QMainWindow):
             platform_names = {
                 "douyin": "抖音",
                 "youtube": "YouTube",
-                "twitter": "Twitter/X",
-                "koushare": "寇享"
+                "twitter": "Twitter/X"
             }
             platform_name = platform_names.get(self.current_platform, "当前平台")
 
@@ -241,14 +358,22 @@ class MainWindow(QMainWindow):
         try:
             self.topbar.set_status("正在解析链接...")
 
+            urls = [url]
             if self.current_platform == "douyin":
-                self.download_manager.add_download(url)
-            elif self.current_platform == "youtube":
-                self.add_youtube_download(url)
-            elif self.current_platform == "twitter":
-                self.add_twitter_download(url)
-            elif self.current_platform == "koushare":
-                self.add_koushare_download(url)
+                import re
+                candidates = re.findall(r'https?://(?:v\.douyin\.com|(?:www\.|m\.)?douyin\.com|www\.iesdouyin\.com|dy\.tt)/[^\s<>"\u3000-\u303f\u4e00-\u9fff]+', clipboard_text)
+                urls = list(dict.fromkeys(self.extract_douyin_url(item.rstrip('.,;!?)')) for item in candidates)) or [url]
+            for url in urls:
+                if self.topbar.get_download_mode() == "account":
+                    self.add_account_download(url)
+                elif self.current_platform == "douyin" and self.topbar.get_download_mode() == "note":
+                    self.add_note_download(url)
+                elif self.current_platform == "douyin":
+                    self.download_manager.add_download(url)
+                elif self.current_platform == "youtube":
+                    self.add_youtube_download(url)
+                elif self.current_platform == "twitter":
+                    self.add_twitter_download(url)
 
             self.topbar.set_status(f"已添加下载任务 (共 {self.video_list.get_video_count()} 个)")
         except Exception as e:
@@ -263,8 +388,6 @@ class MainWindow(QMainWindow):
             return "youtube.com" in url or "youtu.be" in url
         elif platform == "twitter":
             return "twitter.com" in url or "x.com" in url
-        elif platform == "koushare":
-            return self.koushare_downloader.is_koushare_url(url)
         return False
 
     def get_supported_formats(self, platform: str) -> str:
@@ -272,8 +395,7 @@ class MainWindow(QMainWindow):
         formats = {
             "douyin": "- https://v.douyin.com/xxxxx/\n- https://www.douyin.com/video/xxxxx",
             "youtube": "- https://www.youtube.com/watch?v=xxxxx\n- https://youtu.be/xxxxx\n- https://www.youtube.com/shorts/xxxxx",
-            "twitter": "- https://twitter.com/user/status/xxxxx\n- https://x.com/user/status/xxxxx",
-            "koushare": "- https://www.koushare.com/live/details/xxxxx?vid=xxxxx\n- https://www.koushare.com/video/details/xxxxx"
+            "twitter": "- https://twitter.com/user/status/xxxxx\n- https://x.com/user/status/xxxxx"
         }
         return formats.get(platform, "未知格式")
 
@@ -288,8 +410,8 @@ class MainWindow(QMainWindow):
 
     def on_quality_changed(self, quality: str):
         """质量改变"""
-        self.current_quality = quality
         print(f"质量改变: {quality}")
+        # TODO: 实现质量切换逻辑
 
     def on_format_changed(self, format_type: str):
         """格式改变"""
@@ -313,17 +435,42 @@ class MainWindow(QMainWindow):
 
     def on_download_clicked(self, video_id: str):
         """下载按钮点击"""
-        print(f"下载视频: {video_id}")
+        if video_id in self.download_workers or video_id in self.download_manager.workers:
+            return
+        card = self.video_list.video_cards.get(video_id)
+        if card is None:
+            return
+        data = card.video_data
+        url = data.get('url')
+        if not url:
+            return
+        platform_name = data.get('platform')
+        if platform_name == 'note':
+            self.start_account_download(video_id, url, 'douyin', mode='note')
+        elif platform_name == 'account':
+            from core.account_downloader import detect_platform
+            self.start_account_download(video_id, url, detect_platform(url))
+        elif platform_name == 'youtube':
+            self.start_youtube_download(video_id, url)
+        elif platform_name == 'twitter':
+            self.start_twitter_download(video_id, url)
+        else:
+            self.download_manager.start_download(video_id, url)
 
     def on_open_folder_clicked(self, video_id: str):
         """打开文件夹"""
+        if video_id in self.video_list.video_cards:
+            video_data = self.video_list.video_cards[video_id].video_data
+            if video_data.get("platform") == "account":
+                self.open_directory(self.account_download_dir)
+                return
+
         download_dir = self.download_manager.get_download_dir()
         self.open_directory(download_dir)
 
     def on_refresh_clicked(self, video_id: str):
         """刷新按钮点击"""
-        print(f"刷新视频: {video_id}")
-        # TODO: 实现刷新逻辑
+        self.on_download_clicked(video_id)
 
     def add_youtube_download(self, url: str):
         """添加YouTube下载任务"""
@@ -423,49 +570,59 @@ class MainWindow(QMainWindow):
         except Exception as e:
             raise Exception(f"Twitter下载失败: {str(e)}")
 
-    def add_koushare_download(self, url: str):
-        """添加寇享下载任务"""
-        import hashlib
+    def add_account_download(self, url: str):
+        """添加账号级图文/媒体下载任务"""
+        if self.current_platform not in ("douyin", "youtube"):
+            raise Exception("账号图文模式目前支持抖音和 YouTube")
 
-        video_id = hashlib.md5(f"koushare_{url}".encode()).hexdigest()[:16]
+        video_id = f"account_{task_hash(self.current_platform + '_' + url)}"
+        if video_id in self.download_workers:
+            return
+        platform_name = "抖音" if self.current_platform == "douyin" else "YouTube"
+        video_data = {
+            "id": video_id,
+            "url": url,
+            "title": f"{platform_name}账号图文批量下载",
+            "format": "账号图文",
+            "size": "队列",
+            "resolution": "原图优先",
+            "duration": "批量",
+            "status": "pending",
+            "progress": 0,
+            "thumbnail": None,
+            "platform": "account",
+        }
 
-        try:
-            video_info = self.koushare_downloader.get_video_info(url)
+        self.video_list.add_video(video_data)
+        self.start_account_download(video_id, url, self.current_platform,
+                                    published_within_days=self.topbar.get_published_within_days())
 
-            if video_info:
-                video_data = {
-                    "id": video_id,
-                    "url": url,
-                    "title": video_info.get("title", "寇享视频")[:50],
-                    "format": "MP4",
-                    "size": video_info.get("file_size", "未知"),
-                    "resolution": video_info.get("resolution", "未知"),
-                    "duration": video_info.get("duration_string", "未知"),
-                    "status": "pending",
-                    "progress": 0,
-                    "thumbnail": video_info.get("thumbnail"),
-                    "platform": "koushare"
-                }
-            else:
-                video_data = {
-                    "id": video_id,
-                    "url": url,
-                    "title": "寇享视频",
-                    "format": "MP4",
-                    "size": "未知",
-                    "resolution": "未知",
-                    "duration": "未知",
-                    "status": "pending",
-                    "progress": 0,
-                    "thumbnail": None,
-                    "platform": "koushare"
-                }
+    def add_note_download(self, url: str):
+        video_id = f"note_{task_hash(url)}"
+        if video_id in self.download_workers:
+            return
+        video_data = {
+            "id": video_id, "url": url, "title": "抖音单篇图文下载", "format": "图文图片",
+            "size": "待解析", "resolution": "最高可用清晰度", "duration": "单篇",
+            "status": "pending", "progress": 0, "thumbnail": None, "platform": "note",
+        }
+        self.video_list.add_video(video_data)
+        self.start_account_download(video_id, url, "douyin", mode="note")
 
-            self.video_list.add_video(video_data)
-            self.start_koushare_download(video_id, url)
+    def start_account_download(self, video_id: str, url: str, platform_name: str, mode: str = "account",
+                               published_within_days: Optional[int] = None):
+        """启动账号级批量下载"""
+        output_dir = self.download_manager.download_dir if mode == "note" else self.account_download_dir
+        worker = AccountDownloadWorker(video_id, platform_name, url, output_dir, mode=mode,
+                                       published_within_days=published_within_days)
+        worker.progress_updated.connect(self.on_progress_updated)
+        worker.status_changed.connect(self.on_status_changed)
+        worker.download_completed.connect(self.on_account_download_completed)
+        worker.error_occurred.connect(self.on_error_occurred)
+        worker.finished.connect(lambda: self._cleanup_worker(video_id))
 
-        except Exception as e:
-            raise Exception(f"寇享下载失败: {str(e)}")
+        self.download_workers[video_id] = worker
+        worker.start()
 
     def _cleanup_worker(self, video_id: str):
         """清理完成的工作线程"""
@@ -572,58 +729,6 @@ class MainWindow(QMainWindow):
         self.download_workers[video_id] = worker
         worker.start()
 
-    def start_koushare_download(self, video_id: str, url: str):
-        """开始寇享下载"""
-        class KoushareDownloadWorker(QThread):
-            progress_updated = pyqtSignal(str, int, str)
-            status_changed = pyqtSignal(str, str)
-            download_completed = pyqtSignal(str, dict)
-            error_occurred = pyqtSignal(str, str)
-
-            def __init__(self, video_id, url, downloader, quality):
-                super().__init__()
-                self.video_id = video_id
-                self.url = url
-                self.downloader = downloader
-                self.quality = quality
-
-            def run(self):
-                try:
-                    self.status_changed.emit(self.video_id, "downloading")
-                    self.progress_updated.emit(self.video_id, 10, "正在解析视频...")
-
-                    def progress_callback(progress, message):
-                        self.progress_updated.emit(self.video_id, progress, message)
-
-                    result = self.downloader.download_video(
-                        self.url,
-                        quality=self.quality,
-                        progress_callback=progress_callback
-                    )
-
-                    if result.get("success"):
-                        self.progress_updated.emit(self.video_id, 100, "下载完成")
-                        self.status_changed.emit(self.video_id, "success")
-                        self.download_completed.emit(self.video_id, result)
-                    else:
-                        error = result.get("error", "未知错误")
-                        self.status_changed.emit(self.video_id, "error")
-                        self.error_occurred.emit(self.video_id, error)
-
-                except Exception as e:
-                    self.status_changed.emit(self.video_id, "error")
-                    self.error_occurred.emit(self.video_id, str(e))
-
-        worker = KoushareDownloadWorker(video_id, url, self.koushare_downloader, self.current_quality)
-        worker.progress_updated.connect(self.on_progress_updated)
-        worker.status_changed.connect(self.on_status_changed)
-        worker.download_completed.connect(self.on_koushare_download_completed)
-        worker.error_occurred.connect(self.on_error_occurred)
-        worker.finished.connect(lambda: self._cleanup_worker(video_id))
-
-        self.download_workers[video_id] = worker
-        worker.start()
-
     def on_youtube_download_completed(self, video_id: str, result: dict):
         """YouTube下载完成处理"""
         # 显示状态
@@ -645,15 +750,6 @@ class MainWindow(QMainWindow):
         print(f"📊 Twitter/X下载完成 - 视频ID: {video_id}, 总视频数: {total_videos}")
 
         self.handle_download_completed(video_id, result, "Twitter/X")
-
-    def on_koushare_download_completed(self, video_id: str, result: dict):
-        """寇享下载完成处理"""
-        self.topbar.set_status("✅ 寇享下载完成")
-
-        total_videos = len(self.video_list.video_cards)
-        print(f"📊 寇享下载完成 - 视频ID: {video_id}, 总视频数: {total_videos}")
-
-        self.handle_download_completed(video_id, result, "寇享")
 
     def handle_download_completed(self, video_id: str, result: dict, platform: str):
         """通用下载完成处理"""
@@ -687,6 +783,36 @@ class MainWindow(QMainWindow):
         file_count = len(downloaded_files)
         QMessageBox.information(self, "下载完成",
                               f"{platform}视频下载完成！\n共下载 {file_count} 个文件")
+
+    def on_account_download_completed(self, video_id: str, result: dict):
+        """账号级下载完成处理"""
+        summary = result.get("summary", {})
+        profile = result.get("profile", {})
+        downloaded_count = summary.get("success_count", 0)
+        skipped_count = summary.get("skipped_count", 0)
+        failed_count = summary.get("failed_count", 0)
+        display_name = profile.get("display_name", "账号")
+        mode = result.get("mode", "account")
+        collection_complete = profile.get("metadata", {}).get("collection_complete", result.get("success", False) if profile.get("platform") != "douyin" else False)
+        collection_warning = profile.get("metadata", {}).get("collection_warning", "")
+
+        if not collection_complete:
+            self.topbar.set_status(f"⚠️ {display_name} 已保存可获取图片，账号全量尚未完成")
+        elif failed_count:
+            self.topbar.set_status(f"⚠️ {display_name} 部分完成：成功 {downloaded_count}，失败 {failed_count}")
+        else:
+            self.topbar.set_status(f"✅ {display_name} {'单篇图文' if mode == 'note' else '账号图文'}下载完成")
+
+        QMessageBox.information(
+            self,
+            "图文下载结果",
+            f"{display_name} 的{'单篇图文' if mode == 'note' else '账号图文'}处理完成。\n"
+            f"新下载：{downloaded_count}\n"
+            f"已跳过：{skipped_count}\n"
+            f"失败：{failed_count}\n\n"
+            f"{collection_warning}\n"
+            f"保存位置：{self.download_manager.download_dir if mode == 'note' else self.account_download_dir}",
+        )
 
     def on_delete_clicked(self, video_id: str):
         """删除按钮点击"""
@@ -773,7 +899,7 @@ class MainWindow(QMainWindow):
     def on_error_occurred(self, video_id: str, error_message: str):
         """错误发生"""
         self.topbar.set_status(f"❌ 下载失败：{error_message[:50]}")
-        QMessageBox.warning(self, "下载失败", f"视频下载失败：\n{error_message}")
+        QMessageBox.warning(self, "下载失败", f"资源下载失败：\n{error_message}")
 
     def open_directory(self, path: str):
         """打开目录"""

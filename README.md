@@ -2,14 +2,14 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-2.0.0-blue.svg)
+![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.7+-green.svg)
 ![License](https://img.shields.io/badge/license-MIT-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)
 
 **多平台视频下载工具 | Multi-Platform Video Downloader**
 
-基于 PyQt5 的多平台视频下载工具，支持抖音、YouTube、Twitter/X、寇享（Koushare）视频下载
+基于 PyQt5 的多平台视频下载工具，支持抖音、YouTube、Twitter/X 视频下载（2.1.0 起移除寇享入口，源码保留在 `core/koushare_downloader.py`）
 
 [功能特性](#-功能特性) • [安装使用](#-安装使用) • [使用说明](#-使用说明) • [项目结构](#-项目结构)
 
@@ -23,6 +23,8 @@
 - **🎬 无水印下载** - 支持下载无水印高清视频
 - **📸 图片集支持** - 完整下载抖音图片集内容
 - **🔄 智能解析** - 自动识别和解析抖音链接
+- **👤 账号图文批量下载** - 粘贴账号主页链接，批量采集并下载图文作品
+- **🕒 发布时间阈值** - 只下载最近 1-150 天发布的作品（默认 30 天），到阈值自动停止翻页
 
 ### 📺 YouTube下载
 - **🎬 高质量下载** - 支持4K、1080p等多种画质
@@ -35,7 +37,7 @@
 - **🔗 链接识别** - 自动识别推文中的视频链接
 - **⚡ 快速下载** - 优化的下载体验
 
-### 📚 寇享下载
+### 📚 寇享下载（2.1.0 起未接入界面，源码保留）
 - **📺 回放与视频页支持** - 支持直播回放页和视频详情页下载
 - **🎞️ HLS 下载** - 通过 ffmpeg 下载并合并 m3u8 视频流
 - **🔽 画质回退** - 优先请求高画质，不可用时自动回退

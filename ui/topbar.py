@@ -12,7 +12,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from PyQt5.QtWidgets import (QWidget, QHBoxLayout, QPushButton, QComboBox,
-                            QLabel, QApplication)
+                            QLabel, QSpinBox, QApplication)
 from PyQt5.QtCore import Qt, pyqtSignal
 from ui.styles import TOPBAR_STYLE
 
@@ -60,10 +60,22 @@ class TopBar(QWidget):
         layout.addWidget(type_label)
 
         self.type_combo = QComboBox()
-        self.type_combo.addItems(["视频", "音频", "封面"])
-        self.type_combo.setCurrentText("视频")
+        self.type_combo.addItems(["单篇图文", "账号图文", "视频", "音频", "封面"])
+        self.type_combo.setCurrentText("单篇图文")
         self.type_combo.currentTextChanged.connect(self.on_type_changed)
         layout.addWidget(self.type_combo)
+
+        # 账号图文的发布时间阈值：只下载最近 N 天发布的作品
+        self.days_label = QLabel("最近")
+        layout.addWidget(self.days_label)
+
+        self.days_spin = QSpinBox()
+        self.days_spin.setRange(1, 150)
+        self.days_spin.setValue(30)
+        self.days_spin.setSuffix(" 天")
+        self.days_spin.setFixedWidth(90)
+        self.days_spin.setToolTip("账号图文只下载最近 N 天发布的作品，可选 1-150 天")
+        layout.addWidget(self.days_spin)
 
         # 质量选择
         quality_label = QLabel("质量")
@@ -92,6 +104,30 @@ class TopBar(QWidget):
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: #6C757D; font-size: 13px; min-width: 200px;")
         layout.addWidget(self.status_label)
+        self.update_image_controls()
+
+    def update_image_controls(self):
+        image_mode = self.platform_label.text().endswith("抖音") and self.type_combo.currentText() in ("单篇图文", "账号图文")
+        if image_mode:
+            self.quality_combo.clear()
+            self.quality_combo.addItem("最高可用清晰度")
+            self.format_combo.clear()
+            self.format_combo.addItem("保留原格式")
+        else:
+            self.quality_combo.clear()
+            self.quality_combo.addItems(["原画", "超清(1080p)", "高清(720p)"])
+            self.format_combo.clear()
+            self.format_combo.addItems(["MP4", "AVI", "MKV", "MOV"])
+        self.quality_combo.setEnabled(not image_mode)
+        self.format_combo.setEnabled(not image_mode)
+
+        is_account = self.type_combo.currentText() == "账号图文"
+        self.days_label.setVisible(is_account)
+        self.days_spin.setVisible(is_account)
+
+    def get_published_within_days(self) -> int:
+        """账号图文的发布时间阈值（天），合法范围 1-150。"""
+        return self.days_spin.value()
 
     def on_paste_clicked(self):
         """粘贴按钮点击事件"""
@@ -100,6 +136,7 @@ class TopBar(QWidget):
     def on_type_changed(self, text):
         """下载类型改变事件"""
         self.download_type_changed.emit(text)
+        self.update_image_controls()
 
     def on_quality_changed(self, text):
         """质量改变事件"""
@@ -118,16 +155,29 @@ class TopBar(QWidget):
         platform_map = {
             "douyin": "🎵 抖音",
             "youtube": "📺 YouTube",
-            "twitter": "🐦 Twitter/X",
-            "koushare": "📚 寇享"
+            "twitter": "🐦 Twitter/X"
         }
         platform_text = platform_map.get(platform, "🎵 抖音")
         self.platform_label.setText(platform_text)
+        self.update_image_controls()
 
     def get_clipboard_text(self) -> str:
         """获取剪贴板文本"""
         clipboard = QApplication.clipboard()
         return clipboard.text().strip()
+
+    def get_download_mode(self) -> str:
+        """Return an internal download mode for the selected type."""
+        current = self.type_combo.currentText()
+        if current == "单篇图文":
+            return "note"
+        if current == "账号图文":
+            return "account"
+        if current == "音频":
+            return "audio"
+        if current == "封面":
+            return "thumbnail"
+        return "single"
 
     def update_quality_options(self, platform: str):
         """根据平台更新质量选项"""
@@ -141,10 +191,6 @@ class TopBar(QWidget):
             self.quality_combo.addItems([
                 "最佳质量", "1080p", "720p", "480p", "360p"
             ])
-        elif platform == "koushare":
-            self.quality_combo.addItems([
-                "最佳质量", "1080p", "720p", "480p"
-            ])
         else:  # douyin
             self.quality_combo.addItems([
                 "原画", "超清(1080p)", "高清(720p)", "标清(480p)"
@@ -152,4 +198,5 @@ class TopBar(QWidget):
 
         # 设置默认选项
         self.quality_combo.setCurrentIndex(0)
-
+        if platform == "douyin" and self.get_download_mode() in ("note", "account"):
+            self.update_image_controls()

@@ -65,9 +65,6 @@ class Sidebar(QWidget):
         self.twitter_btn = self.create_platform_button("🐦\nTwitter/X", "twitter")
         layout.addWidget(self.twitter_btn)
 
-        self.koushare_btn = self.create_platform_button("📚\n寇享", "koushare")
-        layout.addWidget(self.koushare_btn)
-
         # 分隔线
         layout.addSpacing(10)
         function_label = QLabel("功能")
@@ -97,7 +94,7 @@ class Sidebar(QWidget):
         layout.addWidget(settings_btn)
 
         # 底部版本信息
-        version_label = QLabel("v1.0.0")
+        version_label = QLabel("v2.1.0")
         version_label.setAlignment(Qt.AlignCenter)
         version_label.setStyleSheet("color: #999; font-size: 11px; padding: 10px;")
         layout.addWidget(version_label)

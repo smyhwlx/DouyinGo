@@ -28,11 +28,11 @@ def setup_app():
     # 创建应用
     app = QApplication(sys.argv)
     app.setApplicationName("VideoGo")
-    app.setApplicationVersion("2.0.0")
+    app.setApplicationVersion("2.1.0")
     app.setOrganizationName("VideoGo")
 
     # 设置应用图标
-    icon_path = os.path.join(os.path.dirname(__file__), "resources", "icons", "icons8-youtube-100.png")
+    icon_path = os.path.join(os.path.dirname(__file__), "resources", "icons", "app_icon.ico")
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
 
@@ -47,8 +47,12 @@ def setup_app():
 
 def main():
     """主函数"""
+    if getattr(sys, 'frozen', False):
+        os.chdir(os.path.dirname(sys.executable))
+    from loguru import logger
+    logger.add(os.path.join(os.getcwd(), 'logs', 'douyingo.log'), rotation='5 MB', retention=3, encoding='utf-8')
     print("=" * 60)
-    print("VideoGo - 多平台视频下载工具 v2.0.0")
+    print("VideoGo - 多平台视频下载工具 v2.1.0")
     print("=" * 60)
     print()
     print("🎵 支持抖音视频下载")
