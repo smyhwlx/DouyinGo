@@ -70,11 +70,13 @@ class TopBar(QWidget):
         layout.addWidget(self.days_label)
 
         self.days_spin = QSpinBox()
-        self.days_spin.setRange(1, 150)
+        self.days_spin.setRange(1, 5000)
         self.days_spin.setValue(30)
         self.days_spin.setSuffix(" 天")
-        self.days_spin.setFixedWidth(90)
-        self.days_spin.setToolTip("账号图文只下载最近 N 天发布的作品，可选 1-150 天")
+        self.days_spin.setFixedWidth(max(90, self.days_spin.sizeHint().width()))
+        self.days_spin.setToolTip(
+            f"账号图文只下载最近 N 天发布的作品，可选 {self.days_spin.minimum()}-{self.days_spin.maximum()} 天"
+        )
         layout.addWidget(self.days_spin)
 
         # 质量选择
@@ -126,7 +128,7 @@ class TopBar(QWidget):
         self.days_spin.setVisible(is_account)
 
     def get_published_within_days(self) -> int:
-        """账号图文的发布时间阈值（天），合法范围 1-150。"""
+        """返回账号图文的发布时间筛选天数。"""
         return self.days_spin.value()
 
     def on_paste_clicked(self):
